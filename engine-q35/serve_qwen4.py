@@ -3,7 +3,7 @@
 serve/server.py) and its pre-tokenizer in the picture encoder (tools/vision/gguf_meta.h).
 
 The server's changes are behind the config's "family": "qwen4" (profile/qwen4-35b-q4_k_xl-768k.template.json sets it); a
-config without it runs as before, so one Strata checkout serves Flash-Next and Qwen4 alike. Eleven changes:
+config without it runs as before, so one Strata checkout serves Flash-Next and Qwen4 alike. Twelve changes:
   - the reasoning-effort words: Qwen4's template takes off / low / high (its default) / xhigh. A client's "medium" reads as high,
     "high" as high, "max" as xhigh, "none" turns thinking off (the template's empty <think></think>).
   - transformers' {% generation %} / {% endgeneration %} tags (the assistant-token mask) are dropped before Jinja compiles the
@@ -31,6 +31,8 @@ config without it runs as before, so one Strata checkout serves Flash-Next and Q
     conversations, is marked for q4e (pin=N), so a new conversation reads only what follows it.
   - pictures on the cards ("engine": true and "prep" in the config's "vision", 31 Dec): q4e's own encoder makes a picture's rows
     (its command VIS); strata-vision on the CPU stays for what the engine cannot take.
+  - GET /v1/load (serve/loadinfo.py, this fork): requests running and waiting, the batch slots, the state and the tokens of
+    the last minute, for a monitor. Whatever the config's "family"; only numbers and fixed texts.
 Idempotent: a file that has the change already is left alone. Run by setup.sh --model qwen4_35b.
 """
 import re
@@ -827,4 +829,36 @@ sub(sv, r'''            vision = Vision(vcfg, log=open(cfg["log"], "a", encoding
             vision = pictures(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
                               env=vision_env(cfg, env), lazy=lazy)
 ''')
+# GET /v1/load (the fork's addition, for a monitor): serve/loadinfo.py makes the response, _run notes when each token came
+load = (Path(__file__).resolve().parent / "serve_extra" / "loadinfo.py").read_text(encoding="utf-8")
+if not (D / "loadinfo.py").is_file() or (D / "loadinfo.py").read_text(encoding="utf-8") != load:
+    (D / "loadinfo.py").write_text(load, encoding="utf-8")
+    done += 1
+sub(sv, '''from serve import loops  # noqa: E402
+''', '''from serve import loops  # noqa: E402
+from serve import loadinfo  # noqa: E402
+''')
+sub(sv, '''        self.status = {"busy": False, "queued": 0}      # GET /status: what the model is doing right now
+''', '''        self.status = {"busy": False, "queued": 0}      # GET /status: what the model is doing right now
+        self.load_tokens = loadinfo.Tokens()             # GET /v1/load: when the last tokens came
+''')
+sub(sv, '''                            last_out = time.perf_counter()
+                            for t in gen:
+''', '''                            last_out = time.perf_counter()
+                            token_at = None                 # GET /v1/load: when this pass's last token came
+                            for t in gen:
+''')
+sub(sv, '''                                n += 1
+                                if first_engine_token_s is None:
+''', '''                                n += 1
+                                token_at = self.load_tokens.add(token_at)
+                                if first_engine_token_s is None:
+''')
+sub(sv, '''            elif path == "/v1/status":
+''', '''            elif path == "/v1/load":
+                if self._authorized():
+                    self._json(200, loadinfo.report(svc), headers={"Cache-Control": "no-store"})
+            elif path == "/v1/status":
+''')
+
 print(f"serve_qwen4.py: {D}: {done} change(s)" if done else f"serve_qwen4.py: {D}: already taught Qwen4")

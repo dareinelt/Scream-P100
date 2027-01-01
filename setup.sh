@@ -377,8 +377,8 @@ fi
 # "family": "qwen4", so the same checkout still serves Flash-Next as before), its tool calls and think ends in the parser,
 # its pre-tokenizer in the picture encoder, logit_bias in q4e's batch slots, and a batch read refused for room waits
 # instead of a 503 (since 10 Dec a second at a try, the control lines given back: "a try a" marks it), and the loop guard
-# (31 Dec: serve/loops.py), the shared start and the pictures on q4e's cards (31 Dec, written after everything before them); a
-# checkout taught earlier is upgraded
+# (31 Dec: serve/loops.py), the shared start and the pictures on q4e's cards (31 Dec, written after everything before them), the
+# fork's GET /v1/load (serve/loadinfo.py); a checkout taught earlier is upgraded
 if [ "$MODEL" = qwen4_35b ]; then
   if grep -qs EFFORT_QWEN4 "$STRATA/serve/frontend.py" && grep -qs _QWEN4_PARSER "$STRATA/serve/frontend.py" &&
      grep -qs 'v = "qwen35"' "$STRATA/tools/vision/gguf_meta.h" &&
@@ -386,7 +386,9 @@ if [ "$MODEL" = qwen4_35b ]; then
      grep -qs "instead of a 503 after 6 tries: a try a" "$STRATA/serve/server.py" &&
      grep -qs "loop guard: the thinking repeated" "$STRATA/serve/server.py" &&
      grep -qs "svc.auto_pin = " "$STRATA/serve/server.py" && grep -qs "AUTO_PIN_CACHE_MAX" "$STRATA/serve/server.py" && grep -qs "pictures = EnginePictures" "$STRATA/serve/server.py" &&
-     cmp -s "$HERE/engine-q35/serve_extra/loops.py" "$STRATA/serve/loops.py"; then
+     grep -qs "loadinfo.report(svc)" "$STRATA/serve/server.py" &&
+     cmp -s "$HERE/engine-q35/serve_extra/loops.py" "$STRATA/serve/loops.py" &&
+     cmp -s "$HERE/engine-q35/serve_extra/loadinfo.py" "$STRATA/serve/loadinfo.py"; then
     ok "Strata's server knows Qwen4"
   elif [ "$CHECK" = 1 ]; then
     todo "teach Strata's server Qwen4's template (engine-q35/serve_qwen4.py)"
