@@ -160,7 +160,7 @@ class State(unittest.TestCase):
 
     def state(self):
         b = loadinfo.report(self.svc)
-        self.assertEqual(bool(b["reasons"]), b["status"] != "ok", b)
+        self.assertEqual(bool(b["reasons"]), b["status"] != "ok" or not b["accepting"], b)
         return b["status"], b["accepting"], b["max_requests"]
 
     def test_the_model(self):
@@ -187,6 +187,9 @@ class State(unittest.TestCase):
     def test_a_full_queue_and_a_server_that_ends(self):
         self.svc.max_queue = 0
         self.assertTrue(self.svc.reserve_inference())
+        self.assertEqual(self.state(), ("ok", False, 1))        # busy, not a fault
+        self.assertEqual(loadinfo.report(self.svc)["reasons"], ["Die Warteschlange ist voll."])
+        self.engine.starting = True
         self.assertEqual(self.state(), ("degraded", False, 1))
         self.svc.begin_drain()
         self.assertEqual(self.state(), ("unavailable", False, 0))

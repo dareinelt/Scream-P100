@@ -74,8 +74,8 @@ def report(svc):
             reasons = ["Der letzte Start des Modells ist fehlgeschlagen; die nächste Anfrage versucht es erneut."]
         else:
             reasons = ["Das Modell wurde beendet und wird mit der nächsten Anfrage neu gestartet."]
-    if accepting and limit is not None and active >= limit:
-        status, accepting = "degraded", False
+    if accepting and limit is not None and active >= limit:      # busy, not a fault: the status stays
+        accepting = False
         reasons.append("Die Warteschlange ist voll.")
 
     if not loaded:
