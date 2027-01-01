@@ -671,7 +671,12 @@ GenRequest parse_gen(const std::string& line, int vocab, int img_pad, int width)
             if (!whole(v, v2) || v2 < 0) throw std::runtime_error("GEN: pin=" + v + " is not a whole number >= 0");
             r.pin = v2;
         }
-        // the conversation cache's other hints (keep, ckpt), Strata's per-request tuning, logprobs: nothing in q4e to set yet;
+        else if (k == "ckpt") {
+            if (v == "0") r.ckpt = false;
+            else if (v == "1") r.ckpt = true;
+            else throw std::runtime_error("GEN: ckpt=" + v + " is not 0 or 1");
+        }
+        // the conversation cache's other hints (keep), Strata's per-request tuning, logprobs: nothing in q4e to set yet;
         // the request goes on without them (an unknown key too: said once on stderr)
         else say_once(k, k + "= is not used by q4e: such requests go on without it");
     }
@@ -1404,6 +1409,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             o.say(std::string("ERR ") + ex.what());
             continue;
         }
+        e.set_ckpt(r.ckpt);
         if (r.pin > 0) e.set_pin_prefix(r.ids.data(), (int) r.pin);   // the parked entry that is the prefix is kept (Strata's pin=)
         if (cmd == "BGEN" || cmd == "BGENI") {
             try {

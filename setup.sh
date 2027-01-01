@@ -84,6 +84,7 @@
 #                    (docs/GUIDE.md#two-quadro-p5000-16-gb, docs/Q4E.md#two-quadro-p5000-16-gb)
 #   --q4e-pf-dp4a N  with --model qwen4_35b --engine q4e --p5000: Q4E_PF_DP4A (0 off, 1, or 2 = experts only, the
 #                    recommended first step; lossy against the f32 prompt path)
+#   --no-iommu-pt    skip enabling kernel parameter iommu=pt in GRUB for GPU-to-GPU P2P DMA
 #   --check          only check and report
 # Environment: HF_TOKEN (sent to Hugging Face if set), CUDA, HOSTCXX (as for build.sh), JOBS (encoder build, default 6).
 set -euo pipefail
@@ -145,10 +146,10 @@ declare -A SHA=([${IQ3_S[0]}]=4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb8
                 [$MMPROJ]=b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0
                 [$QWEN4_MMPROJ]=3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6)
 
-[ $# -ge 1 ] && [ "${1#-}" = "$1" ] || die "usage: bash setup.sh DATA [--model iq3_s|q4_k_xl|edge0|qwen4_35b] [--engine split|q4e] [--quant q4_k_xl|q5_k_xl|q3_k_xl|abliterated] [--models DIR] [--strata DIR] [--no-pictures] [--pictures-gpu] [--cpu-experts] [--route-prior X] [--ram 96|64|32] [--coder] [--fast] [--gpu A,B] [--p5000] [--q4e-pf-dp4a 0|1|2] [--check]"
+[ $# -ge 1 ] && [ "${1#-}" = "$1" ] || die "usage: bash setup.sh DATA [--model iq3_s|q4_k_xl|edge0|qwen4_35b] [--engine split|q4e] [--quant q4_k_xl|q5_k_xl|q3_k_xl|abliterated] [--models DIR] [--strata DIR] [--no-pictures] [--pictures-gpu] [--cpu-experts] [--route-prior X] [--ram 96|64|32] [--coder] [--fast] [--gpu A,B] [--p5000] [--q4e-pf-dp4a 0|1|2] [--no-iommu-pt] [--check]"
 DATA=$1
 shift
-MODEL=iq3_s ENGINE= QUANT=q4_k_xl MODELS='' STRATA='' PICTURES=1 PICTURES_GPU=0 CPU_EXPERTS=0 PRIOR=0 RAM=96 RAM_SET=0 CODER=0 FAST=0 CHECK=0 GPU='' P5000=0 Q4E_PF_DP4A=0
+MODEL=iq3_s ENGINE= QUANT=q4_k_xl MODELS='' STRATA='' PICTURES=1 PICTURES_GPU=0 CPU_EXPERTS=0 PRIOR=0 RAM=96 RAM_SET=0 CODER=0 FAST=0 CHECK=0 IOMMU_PT=1 GPU='' P5000=0 Q4E_PF_DP4A=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --model) MODEL=${2:?--model iq3_s, q4_k_xl, edge0 or qwen4_35b}
@@ -170,6 +171,7 @@ while [ $# -gt 0 ]; do
     --p5000) P5000=1; shift ;;
     --q4e-pf-dp4a) Q4E_PF_DP4A=${2:?--q4e-pf-dp4a 0, 1 or 2}
              case "$Q4E_PF_DP4A" in 0|1|2) ;; *) die "--q4e-pf-dp4a: 0 (off), 1 or 2 (experts only, recommended first)" ;; esac; shift 2 ;;
+    --no-iommu-pt) IOMMU_PT=0; shift ;;
     --check) CHECK=1; shift ;;
     *) die "unknown option $1" ;;
   esac
@@ -383,7 +385,7 @@ if [ "$MODEL" = qwen4_35b ]; then
      grep -qs 'get("engine") != "q4e"' "$STRATA/serve/logit_bias.py" &&
      grep -qs "instead of a 503 after 6 tries: a try a" "$STRATA/serve/server.py" &&
      grep -qs "loop guard: the thinking repeated" "$STRATA/serve/server.py" &&
-     grep -qs "svc.auto_pin = " "$STRATA/serve/server.py" && grep -qs "pictures = EnginePictures" "$STRATA/serve/server.py" &&
+     grep -qs "svc.auto_pin = " "$STRATA/serve/server.py" && grep -qs "AUTO_PIN_CACHE_MAX" "$STRATA/serve/server.py" && grep -qs "pictures = EnginePictures" "$STRATA/serve/server.py" &&
      cmp -s "$HERE/engine-q35/serve_extra/loops.py" "$STRATA/serve/loops.py"; then
     ok "Strata's server knows Qwen4"
   elif [ "$CHECK" = 1 ]; then
@@ -595,6 +597,85 @@ else
   fi
 fi
 CFG1=$DATA/profile-one.json
+
+# ------------------------------------------------------------------ GPU-to-GPU P2P DMA (iommu=pt)
+# On bare-metal multi-GPU hosts with hardware IOMMU translation enabled (DMA instead of identity),
+# CUDA peer-to-peer writes between cards fail or bounce through host RAM (~27% slower decode windows
+# on 2x Tesla P100). Adding iommu=pt in GRUB switches IOMMU groups to identity/passthrough after reboot.
+p2p_iommu_setup() {
+  [ "$IOMMU_PT" = 1 ] || { ok "GPU P2P iommu=pt check skipped (--no-iommu-pt)"; return 0; }
+  if [ -r /sys/class/dmi/id/sys_vendor ] && grep -qiE 'qemu|kvm|vmware|virtualbox|xen|microsoft|parallels' /sys/class/dmi/id/sys_vendor 2>/dev/null; then
+    ok "GPU P2P iommu=pt skipped (virtual machine guest)"
+    return 0
+  fi
+  if grep -qwE 'iommu=pt|intel_iommu=off|amd_iommu=off' /proc/cmdline 2>/dev/null; then
+    ok "GPU P2P kernel parameter active ($(grep -oE '(intel_|amd_)?iommu=[^ ]+' /proc/cmdline | tr '\n' ' ' | sed 's/ $//'))"
+    return 0
+  fi
+  local has_dma=0
+  for t in /sys/kernel/iommu_groups/*/type; do
+    [ -r "$t" ] || continue
+    if grep -qwi 'DMA' "$t" 2>/dev/null; then
+      has_dma=1
+      break
+    fi
+  done
+  if [ "$has_dma" = 0 ]; then
+    ok "GPU P2P: no translating IOMMU groups detected"
+    return 0
+  fi
+  local grub=/etc/default/grub
+  if [ ! -f "$grub" ]; then
+    say "WARNING: translating IOMMU active (blocks GPU P2P) and $grub not found; add iommu=pt to your bootloader and reboot"
+    return 0
+  fi
+  if grep -qE '^GRUB_CMDLINE_LINUX(_DEFAULT)?=.*\biommu=pt\b' "$grub"; then
+    say "NOTICE: iommu=pt is already configured in $grub - reboot this host to activate GPU-to-GPU P2P DMA"
+    return 0
+  fi
+  if [ "$CHECK" = 1 ]; then
+    todo "add iommu=pt to $grub and run update-grub for GPU-to-GPU P2P DMA (reboot required)"
+    return 0
+  fi
+  local sudo_cmd=()
+  if [ "$(id -u)" -ne 0 ]; then
+    if command -v sudo >/dev/null && sudo -n true 2>/dev/null; then
+      sudo_cmd=(sudo)
+    else
+      say "WARNING: translating IOMMU active (blocks GPU P2P). Run as root to enable P2P:"
+      say "  sudo cp $grub ${grub}.bak.pre-iommu-pt && sudo sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT="\(.*\)"/GRUB_CMDLINE_LINUX_DEFAULT="\1 iommu=pt"/' $grub && sudo update-grub && sudo reboot"
+      return 0
+    fi
+  fi
+  "${sudo_cmd[@]}" cp -n "$grub" "${grub}.bak.pre-iommu-pt"
+  "${sudo_cmd[@]}" python3 - "$grub" <<'PYGRUB'
+import re, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+txt = p.read_text(encoding="utf-8")
+def repl(m):
+    val = m.group(1).strip()
+    if re.search(r"\biommu=pt\b", val):
+        return m.group(0)
+    new_val = (val + " iommu=pt").strip()
+    return f'GRUB_CMDLINE_LINUX_DEFAULT="{new_val}"'
+new_txt, n = re.subn(r'^GRUB_CMDLINE_LINUX_DEFAULT="([^"]*)"', repl, txt, count=1, flags=re.M)
+if n == 0:
+    new_txt = txt.rstrip("\n") + '\nGRUB_CMDLINE_LINUX_DEFAULT="iommu=pt"\n'
+p.write_text(new_txt, encoding="utf-8")
+PYGRUB
+  if command -v update-grub >/dev/null; then
+    "${sudo_cmd[@]}" update-grub
+  elif command -v grub2-mkconfig >/dev/null && [ -d /boot/grub2 ]; then
+    "${sudo_cmd[@]}" grub2-mkconfig -o /boot/grub2/grub.cfg
+  elif command -v grub-mkconfig >/dev/null && [ -d /boot/grub ]; then
+    "${sudo_cmd[@]}" grub-mkconfig -o /boot/grub/grub.cfg
+  else
+    say "WARNING: updated $grub with iommu=pt, but no update-grub/grub-mkconfig found; regenerate GRUB config manually"
+  fi
+  say "NOTICE: iommu=pt added to $grub (backup: ${grub}.bak.pre-iommu-pt). Reboot this host to activate GPU-to-GPU P2P DMA."
+}
+p2p_iommu_setup
 
 if [ "$CHECK" = 1 ]; then
   say "$TODO step(s) to do"

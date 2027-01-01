@@ -609,14 +609,17 @@ sub(sv, r'''            if lead:
                 req["strata_prefix"] = {"messages": lead}
 ''', r'''            if lead:
                 req["strata_prefix"] = {"messages": lead}
-        if self.auto_pin and req is not None and req.get("strata_prefix") is None and not images and not ds_pics:
+        if req is not None and req.get("strata_prefix") is False:
+            req["strata_prefix"] = None
+        elif self.auto_pin and os.environ.get("STRATA_QWEN4_AUTO_PIN", "1") != "0" and req is not None and req.get("strata_prefix") is None and not images and not ds_pics:
             pin = self.shared_start(messages, tools, kwargs, ids)
             if pin:
                 req["strata_prefix"] = {"tokens": pin}
 ''')
 sub(sv, r'''    @staticmethod
     def deepseek_shared_start(messages) -> int:
-''', r'''    AUTO_PIN_MIN = 1024        # a shorter start is read in ~0.6 s: no entry of its own
+''', r'''    AUTO_PIN_MIN = max(1, int(os.environ.get("STRATA_AUTO_PIN_MIN", "256")))  # configurable threshold (256 covers ~500-950 tok clinical prompts too)
+    AUTO_PIN_CACHE_MAX = 64
 
     def shared_start(self, messages, tools, kwargs, ids) -> int:
         """"auto_pin": true in the config (Qwen4 on q4e): how many of the prompt's first tokens are the system prompt with
@@ -636,7 +639,7 @@ sub(sv, r'''    @staticmethod
             head = ids[:n]
             with self.starts_lock:
                 self.starts[key] = head
-                while len(self.starts) > 16:
+                while len(self.starts) > self.AUTO_PIN_CACHE_MAX:
                     self.starts.pop(next(iter(self.starts)))
         return len(head) if self.AUTO_PIN_MIN <= len(head) < len(ids) - 1 else 0
 
@@ -645,7 +648,7 @@ sub(sv, r'''    @staticmethod
 ''')
 sub(sv, r'''    svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
 ''', r'''    svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
-    svc.auto_pin = cfg.get("auto_pin") is True          # Qwen4 on q4e: Service.shared_start()
+    svc.auto_pin = (cfg.get("auto_pin") is True) or (cfg.get("family") == "qwen4" and os.environ.get("STRATA_QWEN4_AUTO_PIN") == "1")
 ''')
 # Pictures on the cards (the vision section's "engine": true and "prep", 31 Dec 2026; docs/Q4E.md, "Pictures").  q4e has the
 # picture encoder in it: a small program (q4e_vis) decodes a picture and brings it to the encoder's size, the engine's command

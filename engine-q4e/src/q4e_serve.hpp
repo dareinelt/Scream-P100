@@ -128,6 +128,9 @@ public:
     // The branches go out by age like any other conversation; with only pinned and kept ones left a new park is refused
     // rather than evicting one. 0: this request pins nothing. A later pin= with another prefix moves the keep
     virtual void set_pin_prefix(const int* ids, int n) { (void) ids; (void) n; }
+    // ckpt=0 on a GEN/BGEN (Strata's strata_checkpoint: false): one-shot request whose suffix will not be continued;
+    // skip parking its prompt/conversation checkpoints while keeping pin= prefix parking intact.
+    virtual void set_ckpt(bool on) { (void) on; }
 
     // ---- images (GENI, --vision): the image-pad token a prompt's picture runs are made of (-1: no images), and the
     // pictures of the conversation the next read goes on with (all of them, in cell order; none: text only). Their rows
@@ -270,6 +273,7 @@ struct GenRequest {
     // is kept out of the eviction, the branches off it go by age like any other conversation (0: none; a pin at or past the
     // prompt's end is no pin)
     long long pin = 0;
+    bool ckpt = true;   // ckpt=0: ephemeral one-shot request (skip parking its prompt/conversation)
     Sampling s;
     std::vector<int> ids;
     std::optional<uint64_t> couple;   // the reply's noise (Q4E_COUPLE=1, a temperature)

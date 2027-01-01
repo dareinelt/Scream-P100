@@ -2007,7 +2007,12 @@ struct Engine {
         sync();
     }
     pf::Reader* pf = nullptr;   // prompts of more than pf_min tokens: all but the last in chunks (nullptr: Q4E_PF=0)
-    int pf_min = 32;
+    int pf_min = [] {
+        const char* e = std::getenv("Q4E_PF_MIN");
+        if (!e) return 32;
+        const int n = std::atoi(e);
+        return n < 1 ? 1 : n;
+    }();
 
     // a tensor's bytes copied into the process's own memory (8 threads): the page cache gives the mapping's pages to other work on
     // the server, and a token reads 16 random rows of PLE's 10.7 GB table (4 Dec: decode 61 instead of 107 tok/s with cold pages)
@@ -5203,10 +5208,13 @@ struct Engine {
         points.push_back(std::move(p));
     }
     // the read has ended, or was stopped (the cards are done with it), or slot 0's conversation has just been parked: its points parked
-    void park_points(long guard = -1) {
+    void park_points(long guard = -1, bool only_pin = false) {
         while (!points.empty() && points.back().pos > (int) hist.size()) points.pop_back();
-        for (Point& p : points)
+        for (Point& p : points) {
+            if (only_pin && (pin_prefix.empty() || p.pos != (int) pin_prefix.size() || !std::equal(pin_prefix.begin(), pin_prefix.end(), hist.begin())))
+                continue;
             if (!point_in(park, p)) park_guard = guard, park_one(0, false, false, false, &p);
+        }
         points_thin(points, (int) hist.size());
     }
     // the prompt goes on from all of slot 0's conversation: its end parked when it is a good way (Q4E_PARK_STEP, 512 tokens) behind the last
@@ -6565,6 +6573,14 @@ class Served : public ServeEngine {
         if (!ok) throw std::runtime_error("cannot write " + rows);
     }
     void set_pin_prefix(const int* ids, int n) override { en.set_pin_prefix(ids, n); }
+    bool req_ckpt = true;
+    std::vector<char> slot_ephemeral;
+    void set_ckpt(bool on) override { req_ckpt = on; }
+    bool may_park_slot(int s) const { return s < 0 || s >= (int) slot_ephemeral.size() || !slot_ephemeral[(size_t) s]; }
+    void mark_slot_ephemeral(int s, bool ephem) {
+        if (slot_ephemeral.size() < (size_t) en.nslot) slot_ephemeral.assign((size_t) en.nslot, 0);
+        if (s >= 0 && s < (int) slot_ephemeral.size()) slot_ephemeral[(size_t) s] = ephem ? 1 : 0;
+    }
     std::vector<Image> pimg;
     bool is_eos(int t) const override { return t == 248046 || t == 248044; }
     int max_window() const override { return TMAX; }
@@ -6615,16 +6631,17 @@ class Served : public ServeEngine {
         if (pos0 + n > MAXPOS) throw std::runtime_error("q4e serve: past the KV's " + std::to_string(MAXPOS) + " positions");
         const int head = reply_head(ids, n);
         int nxt = -1, start = 0;
-        if (en.pf && head >= en.pf_min) {   // all but the last few tokens in chunks (with the MTP layer's cache of their pairs)
+        if (en.pf && (head >= en.pf_min || en.pin_boundary(ids, head, pos0) > 0)) {   // all but the last few tokens in chunks (with the MTP layer's cache of their pairs)
             il_ok = reading0;   // a batch slot's read: the other slots' windows may go between its chunks (none at its end)
             struct Il {
                 bool& f;
                 ~Il() { f = false; }
             } il_end{il_ok};
             if (!en.pf->read(ids, head, pos0, chunk_done)) {
+                mark_slot_ephemeral(0, !req_ckpt);
                 pend.on = false;
                 d0 = -1;
-                en.park_points();
+                en.park_points(-1, !req_ckpt);
                 return -1;
             }
             start = head;
@@ -6650,9 +6667,10 @@ class Served : public ServeEngine {
                 if (i + T < n) catch_up(ids[i + T]);
             }
             if (!chunk_done(i + T)) {
+                mark_slot_ephemeral(0, !req_ckpt);
                 pend.on = false;
                 d0 = -1;
-                en.park_points();
+                en.park_points(-1, !req_ckpt);
                 return -1;
             }
             i += T;
@@ -6662,8 +6680,9 @@ class Served : public ServeEngine {
         // longer one that goes on from it (Q4E_PARK_PROMPT_MAX: of up to so many positions; 32768 until 29 Dec, when its copy came down to its new rows and its states: then a longer
         // conversation whose reply did not come back as it was written was read again from the last 65536 on, or whole when another one had been in slot 0)
         static const int ppmax = std::getenv("Q4E_PARK_PROMPT_MAX") ? std::atoi(std::getenv("Q4E_PARK_PROMPT_MAX")) : INT_MAX;
-        if (ck_new && en.ck_pos > 0 && en.ck_pos <= ppmax && !en.k[0].slots.empty()) en.park_slot(0, true);
-        en.park_points();   // (their rows are the prompt's: only its states each)
+        if (req_ckpt && ck_new && en.ck_pos > 0 && en.ck_pos <= ppmax && !en.k[0].slots.empty()) en.park_slot(0, true);
+        en.park_points(-1, !req_ckpt);   // (their rows are the prompt's: only its states each; ckpt=0 parks pin= prefix only)
+        mark_slot_ephemeral(0, !req_ckpt);
         return nxt;
     }
     void verify(const int* win, int n, int* next) override {
@@ -6761,6 +6780,10 @@ class Served : public ServeEngine {
         owner[to] = p;
         if (p >= 0) es[p] = to;
         owner[from] = -1;
+        if (!slot_ephemeral.empty()) {
+            slot_ephemeral[(size_t) to] = slot_ephemeral[(size_t) from];
+            if (from != 0) slot_ephemeral[(size_t) from] = 0;
+        }
         if (from != 0) en.slot_hist(from).clear(), en.cut_link(from, 0), en.set_slot_images(from, {});
     }
     void batch_hold() override {
@@ -6769,7 +6792,7 @@ class Served : public ServeEngine {
         int k = free_fit(n + slot_spare());   // a slot it can grow in, else the smallest that takes it
         if (k < 0) k = free_fit(n + 8);
         if (k >= 0) {
-            en.park_slot(k);   // the free slot's conversation, before the move writes over it
+            if (may_park_slot(k)) en.park_slot(k);   // the free slot's conversation, before the move writes over it
             move_engine(0, k);
             pend.on = false;
             d0 = -1;
@@ -6789,7 +6812,7 @@ class Served : public ServeEngine {
         if (k == 0) return -1;
         if (reading0) return 0;   // engine slot 0 reads a prompt (its windows between the read's chunks): held until the read ends
         if (owner[0] < 0) {
-            if (!en.hist.empty()) en.park_slot(0);   // slot 0's last conversation (a finished request's)
+            if (!en.hist.empty() && may_park_slot(0)) en.park_slot(0);   // slot 0's last conversation (a finished request's)
             move_engine(k, 0);   // (its next draft goes with it: the MTP layer's K/V moved too)
             en.adopted();
             pend.on = false;
@@ -6801,6 +6824,7 @@ class Served : public ServeEngine {
         if (h0 + slot_spare() > cap(k)) return 0;
         // swap: this one parked, slot 0's moved over it, this one back into slot 0
         const std::vector<int> mine = en.slot_hist(k);
+        const char mine_ephem = (k >= 0 && k < (int) slot_ephemeral.size()) ? slot_ephemeral[(size_t) k] : 0;
         en.park_slot(k, false, false, true);
         int plen = 0;
         const int pi = en.park_find(mine.data(), h, plen);
@@ -6808,6 +6832,7 @@ class Served : public ServeEngine {
         const int q = owner[0];
         move_engine(0, k);   // owner[k] = q
         en.unpark(pi, 0);    // (adopted)
+        mark_slot_ephemeral(0, mine_ephem != 0);
         owner[0] = p, es[p] = 0;
         pend.on = false;
         d0 = -1;
@@ -6851,12 +6876,13 @@ class Served : public ServeEngine {
         int pi = en.park_find(ids, n - 1, plen);
         bool from_park = pi >= 0 && plen > (best >= 0 ? bl : keep + 64);
         if (best < 0 && !from_park) {
-            if (own < (int) en.hist.size()) en.park_slot(0, false, soft);   // the read keeps only the shared start of slot 0's conversation
-            else en.park_end();
+            if (own < (int) en.hist.size()) {
+                if (may_park_slot(0)) en.park_slot(0, false, soft);   // the read keeps only the shared start of slot 0's conversation
+            } else if (may_park_slot(0)) en.park_end();
             return;
         }
         bool swapped = false;
-        if (own < (int) en.hist.size()) {
+        if (own < (int) en.hist.size() && may_park_slot(0)) {
             // (17 Dec) when parking slot 0's conversation first would throw out another one, the parked one comes in in its place
             if (from_park && !soft) swapped = en.park_swap(pi);
             // parking slot 0 can throw parked conversations out and moves the others' indices: the one found is the last to go, and
@@ -6904,7 +6930,7 @@ class Served : public ServeEngine {
         // (31 Dec: an empty slot too. move_engine leaves the states of a conversation that went on in slot 0, and the prompt was read on top of them)
         if (hk.empty() || !(common(hk) == (int) hk.size() && (int) hk.size() < n && (int) hk.size() >= plen)) {
             if (pi >= 0) en.park_touch(pi);
-            en.park_slot(k);   // its conversation, before the read writes over it
+            if (may_park_slot(k)) en.park_slot(k);   // its conversation, before the read writes over it
             pi = en.park_find(ids, n - 1, plen);   // the parking moves the parked conversations' indices
             if (pi >= 0 && plen <= cap(k)) en.unpark(pi, k);
             else en.reset_slot(k);
@@ -6937,6 +6963,7 @@ class Served : public ServeEngine {
             i += T;
             if (!chunk_done(i - kept)) return -1;
         }
+        mark_slot_ephemeral(k, !req_ckpt);
         owner[k] = p, es[p] = k, last_n = 0;
         std::fprintf(stderr, "q4e serve: prompt of %d tokens (%d kept) read in engine slot %d's windows: slot 0 decodes %d positions\n", n, kept, k,
                      (int) en.hist.size());
@@ -6957,18 +6984,21 @@ class Served : public ServeEngine {
         int pa = en.park_exact(mine);
         if (pa < 0) return -2;
         en.park_pin(pa, true);
+        const char saved_ephem0 = slot_ephemeral.empty() ? 0 : slot_ephemeral[0];
         const auto t0 = std::chrono::steady_clock::now();
         auto back = [&] {   // slot 0's conversation back where it was
             const int i = en.park_exact(mine);
             if (i < 0) throw std::runtime_error("q4e serve: slot 0's decoding conversation, parked for a read, is gone from the parked ones");
             en.park_pin(i, false);
             en.unpark(i, 0);   // (adopted)
+            if (!slot_ephemeral.empty()) slot_ephemeral[0] = saved_ephem0;
             owner[0] = q, es[q] = 0;
             pend.on = false;
             d0 = -1;
             if (!sd0.empty()) sd0[0] = -1, smrow[0] = -1;
         };
         owner[0] = -1, es[q] = -1;
+        mark_slot_ephemeral(0, true);   // mine is already parked whole above
         pend.on = false;
         d0 = -1;
         mout_gone();
@@ -6985,7 +7015,7 @@ class Served : public ServeEngine {
         catch_up(first);   // the prompt's last MTP pair, with the greedy next token (a guess for a sampled reply)
         pend.on = false;
         d0 = -1;
-        en.park_slot(k);   // the free slot's conversation, before the move writes over it
+        if (may_park_slot(k)) en.park_slot(k);   // the free slot's conversation, before the move writes over it
         move_engine(0, k);
         owner[k] = p, es[p] = k;
         if (!sd0.empty()) sd0[k] = -1, smrow[k] = -1;

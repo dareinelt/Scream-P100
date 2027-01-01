@@ -1,3 +1,12 @@
+> ### ?? Fork-Anpassungen (`dareinelt/Scream-P100`)
+>
+> Dieser Fork basiert auf Upstream `Scream-P100` (`372df47`) und erg?nzt gezielte Latenz-, Prompt-Caching- und Betriebsoptimierungen f?r parallele Echtzeit-Anwendungen (z. B. [AmbuAssist](https://github.com/dareinelt/AmbuAssist) Telefonassistenten auf 2? Tesla P100):
+>
+> - **Qwen4 Auto-Pinning f?r kurze & mittlere System-Prompts (`engine-q35/serve_qwen4.py`)**: Konfigurierbare Schwelle `STRATA_AUTO_PIN_MIN` (Default `256` statt `1024`, damit auch klinische System-Prompts mit 450?950 Token automatisch gepinnt werden), 64-Eintr?ge-Prefix-Cache (`AUTO_PIN_CACHE_MAX=64`), Umgebungsvariable `STRATA_QWEN4_AUTO_PIN=1|0` sowie sauberes Per-Request-Opt-out via `"strata_prefix": false`.
+> - **Ephemeral-Slots / `ckpt=0`-Protokoll (`engine-q4e/src/q4e.cu`, `q4e_serve.hpp/.cpp`, `q4e_mock.cpp`, `test_protocol.py`)**: Unterst?tzung f?r `"strata_checkpoint": false` (`ckpt=0` bei `GEN`/`GENI`/`BGEN`/`BGENI`). Statelose Einzelanfragen ?berspringen das Parken ihrer Konversation in den Host-RAM (0 unn?tige Parks, keine PCIe-D2H-Kopierlast), w?hrend gemeinsam genutzte System-Pr?fixe via `pin=N` weiterhin fest im Cache bleiben. Zus?tzlich l?sst sich die Prefill-Schwelle per `Q4E_PF_MIN` (Default `32`) konfigurieren.
+> - **Automatische Dual-GPU P2P-Aktivierung (`setup.sh`)**: Idempotente `p2p_iommu_setup`-Routine setzt auf Bare-Metal-Hosts mit aktivem DMA-IOMMU automatisch `iommu=pt` in `/etc/default/grub` (mit Backup, `--check` und Opt-out `--no-iommu-pt`). Auf 2? Tesla P100 (Xeon E5-2697 v4) senkte aktiviertes GPU-zu-GPU P2P-DMA (`~2,0 ?s`) das Decode-Fenster um **27,2 %** (`9,84 ? 7,16 ms`) und erh?hte den Single-Slot-Durchsatz um **+42 %**.
+> - **Testabdeckung**: Erg?nzte Protokoll-Tests (`engine-q4e/serve/test_protocol.py`) sowie Auto-Pin-Unit-Tests (`engine-q35/serve_tests/test_qwen4_prefix_cache.py`).
+
 <div align="center">
 
 # 😱 Scream P100

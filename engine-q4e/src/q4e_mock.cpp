@@ -285,6 +285,7 @@ public:
 
     std::string info() const override { return std::string("mock=1") + (pictures() ? " vis=1" : ""); }
     void set_pin_prefix(const int*, int n) override { log("{\"ev\":\"pin\",\"n\":" + std::to_string(n) + "}"); }
+    void set_ckpt(bool on) override { log(std::string("{\"ev\":\"ckpt\",\"on\":") + (on ? "1" : "0") + "}"); }
     // VIS with Q4E_MOCK_VIT=1: a prepared picture's rows, 8 floats each: its first pixel's red, then the row's number; Q4E_MOCK_VIT_MS a picture; at most
     // Q4E_MOCK_VIT_ROWS (1024)
     bool pictures() const override { return vision_ && env_int("Q4E_MOCK_VIT", 0) != 0; }

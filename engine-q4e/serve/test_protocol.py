@@ -251,6 +251,8 @@ def refused_lines():
         line = e.line()
         assert line.startswith("ERR "), (bad, line)
     # keys q4e has nothing for are taken (said once on stderr)
+    e.send("GEN 5 ckpt=2 1,2")
+    assert e.line().startswith("ERR "), "ckpt=2 should be rejected"
     toks, done, _, _ = e.gen([1, 2, 3], max_new=4, keys="ckpt=0 keep=12 pin=7 logprobs=3 pcie_frac=0.5")
     assert toks == FALLBACK[:4], toks
     e.close()
@@ -500,6 +502,24 @@ def main():
             print(f"FAIL  {fn.__name__}: {type(ex).__name__}: {ex}")
     print(f"{len(TESTS) - failed} of {len(TESTS)} passed")
     sys.exit(1 if failed else 0)
+
+
+@test
+def ckpt_and_pin_keys():
+    # ckpt=0|1 and pin=N are parsed and passed to ServeEngine hooks
+    import json
+    log = TMP / "ckpt_pin.log"
+    e = Engine(Q4E_MOCK_LOG=log)
+    toks, _, _, _ = e.gen([10, 20, 30, 40], max_new=2, keys="ckpt=0 pin=2")
+    assert len(toks) == 2, toks
+    toks2, _, _, _ = e.gen([10, 20, 30, 40], max_new=2, keys="ckpt=1")
+    assert len(toks2) == 2, toks2
+    e.close()
+    evs = [json.loads(line) for line in open(log)]
+    ckpts = [ev["on"] for ev in evs if ev.get("ev") == "ckpt"]
+    pins = [ev["n"] for ev in evs if ev.get("ev") == "pin"]
+    assert ckpts == [0, 1], ckpts
+    assert pins == [2], pins
 
 
 if __name__ == "__main__":
