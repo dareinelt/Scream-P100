@@ -7,7 +7,8 @@ Qwen4's tokenizer, and logs every prompt it reads, so the test sees what the eng
 /health, /v1/models, /slots; a chat request (reasoning and answer apart); the same streamed; a tool call (alone and streamed)
 and the turn after its result (the engine reuses the conversation); reasoning_effort none / off / low / medium / high /
 xhigh / max (the prompt's "Reasoning effort is set to ..." and the empty thinking for off); a streaming client that leaves
-while the reply is written and one that leaves while its prompt is read (the engine gets STOP, the next request is answered).
+while the reply is written and one that leaves while its prompt is read (the engine gets STOP, the next request is answered);
+GET /v1/load with a reply being written and a second request waiting, and after both clients left.
 
 The server runs on 127.0.0.1 only, with its own state folder (XDG_STATE_HOME) and STRATA_KEEP_LEFTOVERS=1, so it never
 touches another Strata install's engines; it is stopped at the end."""
@@ -247,12 +248,18 @@ def reasoning_effort():
         assert prompt.endswith("<|im_start|>assistant\n" + tail), (effort, prompt[-80:])
 
 
-def raw_stream(messages, leave):
-    """a streaming request on a bare socket; leave(chunks so far, seconds) says when to close it"""
+def open_stream(messages):
+    """a streaming request on a bare socket: closing it is the client leaving"""
     body = json.dumps({"model": MODEL, "messages": messages, "max_tokens": 4000, "stream": True}).encode()
     s = socket.create_connection(("127.0.0.1", A.port), timeout=30)
     s.sendall(f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
               f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+    return s
+
+
+def raw_stream(messages, leave):
+    """open_stream, read until leave(chunks so far, seconds) says to close it"""
+    s = open_stream(messages)
     got, t0 = b"", time.time()
     s.settimeout(0.2)
     while not leave(got.count(b"data:"), time.time() - t0):
@@ -289,6 +296,44 @@ def client_leaves_while_its_prompt_is_read():
     assert "prompt read stopped after" in line, line
     r = chat([{"role": "user", "content": "ZDRAVO-TEST"}])
     assert r["choices"][0]["message"]["content"].strip() == GREET_A, r["choices"][0]
+
+
+def load():
+    code, text = http("GET", "/v1/load")   # the fork's report for a monitor (engine-q35/serve_extra/loadinfo.py)
+    assert code == 200, (code, text[:300])
+    return json.loads(text)
+
+
+def load_when(active, queued):
+    def seen():
+        d = load()
+        return d if (d["active_requests"], d["queued_requests"]) == (active, queued) else None
+    return wait_for(seen, 30, f"{active} active and {queued} queued in /v1/load")
+
+
+@test
+def load_running_and_waiting():
+    d = load_when(0, 0)
+    assert (d["status"], d["accepting"], d["max_requests"], d["available_requests"], d["reasons"]) == ("ok", True, 1, 1, []), d
+    running = open_stream([{"role": "user", "content": "LONG-TEST"}])
+    waiting = None
+    try:
+        # tokens count while the reply is still being written
+        units = load_when(1, 0)["throughput"]["units"]
+        wait_for(lambda: load()["throughput"]["units"] > units + 20, 20, "the running reply's tokens in /v1/load")
+        # the one slot (--batch 1) is taken: a second request is accepted and waits
+        waiting = open_stream([{"role": "user", "content": "ZDRAVO-TEST"}])
+        d = load_when(2, 1)
+        assert (d["status"], d["accepting"], d["available_requests"]) == ("ok", True, 0), d
+        t = d["throughput"]
+        assert t["units"] > 0 and t["busy_s"] > 0 and t["per_second"] == round(t["units"] / t["busy_s"], 1), t
+    finally:
+        if waiting:
+            waiting.close()
+        running.close()
+    d = load_when(0, 0)                  # both clients left
+    assert d["available_requests"] == 1, d
+    assert chat([{"role": "user", "content": "ZDRAVO-TEST"}])["choices"][0]["message"]["content"].strip() == GREET_A
 
 
 def main():
